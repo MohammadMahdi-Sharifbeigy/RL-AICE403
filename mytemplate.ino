@@ -74,7 +74,7 @@ RobotMode currentMode = MODE_IDLE;
 // 3 4 5  
 // 6 7 8
 int servoDownPositions[NUM_STATES] = {0, 45, 90, 0, 45, 90, 0, 45, 90};
-int servoUpPositions[NUM_STATES] = {180, 180, 180, 135, 135, 135, 90, 90, 90};
+int servoUpPositions[NUM_STATES] = {135, 135, 135, 90, 90, 90, 45, 45, 45};
 
 // Action to state transition mapping
 int actionToState[NUM_STATES][NUM_ACTIONS] = {
@@ -142,6 +142,9 @@ uint8_t readRobotNumber()
 }
 
 void saveQTableToEEPROM() {
+    // Validate Q-table before saving
+    validateQTable();
+    
     int addr = QTABLE_ADDR;
     for (int state = 0; state < NUM_STATES; state++) {
         for (int action = 0; action < NUM_ACTIONS; action++) {
@@ -153,7 +156,7 @@ void saveQTableToEEPROM() {
         }
     }
     EEPROM.commit();
-    Serial.println("Q-table saved to EEPROM");
+    Serial.println("Q-table saved to EEPROM (validated)");
 }
 
 void loadQTableFromEEPROM() {
@@ -169,6 +172,9 @@ void loadQTableFromEEPROM() {
         }
     }
     Serial.println("Q-table loaded from EEPROM");
+    
+    // Validate loaded data
+    validateQTable();
 }
 
 // === NETWORK SETUP FUNCTIONS ===
@@ -286,6 +292,7 @@ void moveToState(int state) {
     lcd.print(downPos);
     lcd.print(" Up:");
     lcd.print(upPos);
+    delay(2000);
     
     // Allow time for servos to reach position
     delay(MEASUREMENT_DELAY);
@@ -293,16 +300,29 @@ void moveToState(int state) {
 
 // === Q-LEARNING FUNCTIONS ===
 void initializeQTable() {
-    // Initialize all Q-values to zero
+    // Initialize all Q-values to small positive values
     for (int state = 0; state < NUM_STATES; state++) {
         for (int action = 0; action < NUM_ACTIONS; action++) {
-            qTable[state][action] = 0.0;
+            qTable[state][action] = 0.0;  // Changed from 0.01 to 0.0
         }
     }
-    Serial.println("Q-table initialized.");
+    Serial.println("Q-table initialized with zeros.");
     
     // Try to load existing Q-table from EEPROM
     loadQTableFromEEPROM();
+    
+    // Verify no NaN values after loading
+    for (int state = 0; state < NUM_STATES; state++) {
+        for (int action = 0; action < NUM_ACTIONS; action++) {
+            if (isnan(qTable[state][action])) {
+                qTable[state][action] = 0.0;
+                Serial.print("Fixed NaN at state ");
+                Serial.print(state);
+                Serial.print(", action ");
+                Serial.println(action);
+            }
+        }
+    }
 }
 
 int chooseAction(int state) {
@@ -384,23 +404,90 @@ float executeAction(int nextState) {
 }
 
 void updateQTable(int state, int action, float reward, int nextState) {
+    // Validate inputs first
+    if (state < 0 || state >= NUM_STATES || action < 0 || action >= NUM_ACTIONS) {
+        Serial.println("Invalid state or action in updateQTable");
+        return;
+    }
+    
+    // Check for NaN in current Q-value
+    if (isnan(qTable[state][action])) {
+        Serial.println("Warning: NaN detected in Q-table, resetting to 0");
+        qTable[state][action] = 0.0;
+    }
+    
     // Find maximum Q-value for next state
     float maxNextQ = getMaxQValue(nextState);
+    
+    // Validate maxNextQ
+    if (isnan(maxNextQ)) {
+        Serial.println("Warning: maxNextQ is NaN, setting to 0");
+        maxNextQ = 0.0;
+    }
     
     // Q-learning update equation:
     // Q(s,a) = Q(s,a) + α[r + γ·max(Q(s',a')) - Q(s,a)]
     float oldQ = qTable[state][action];
     float newQ = oldQ + LEARNING_RATE * (reward + DISCOUNT_FACTOR * maxNextQ - oldQ);
+    
+    // Check for NaN in result
+    if (isnan(newQ)) {
+        Serial.println("Warning: newQ is NaN, keeping old value");
+        newQ = oldQ;
+    }
+    
     qTable[state][action] = newQ;
+
+    Serial.print("State: ");
+    Serial.print(state);
+    Serial.print(", Action: ");
+    Serial.print(action);
+    Serial.print(", OldQ: ");
+    Serial.print(oldQ);
+    Serial.print(", NewQ: ");
+    Serial.print(newQ);
+    Serial.print(", Reward: ");
+    Serial.print(reward);
+    Serial.print(", MaxNextQ: ");
+    Serial.println(maxNextQ);
+}
+
+void validateQTable() {
+    bool foundNaN = false;
+    for (int state = 0; state < NUM_STATES; state++) {
+        for (int action = 0; action < NUM_ACTIONS; action++) {
+            if (isnan(qTable[state][action])) {
+                qTable[state][action] = 0.0;
+                foundNaN = true;
+                Serial.print("Fixed NaN at Q[");
+                Serial.print(state);
+                Serial.print("][");
+                Serial.print(action);
+                Serial.println("]");
+            }
+        }
+    }
+    if (foundNaN) {
+        Serial.println("Q-table validation complete - NaN values fixed");
+    }
 }
 
 float getMaxQValue(int state) {
-    float maxQ = -1000.0;
+    float maxQ = -999999.0;  // Start with very low value
+    bool foundValidAction = false;
     
     for (int action = 0; action < NUM_ACTIONS; action++) {
-        if (actionToState[state][action] != -1 && qTable[state][action] > maxQ) {
-            maxQ = qTable[state][action];
+        if (actionToState[state][action] != -1) {  // Valid action
+            foundValidAction = true;
+            if (qTable[state][action] > maxQ) {
+                maxQ = qTable[state][action];
+            }
         }
+    }
+    
+    // If no valid actions found, return 0 instead of negative value
+    if (!foundValidAction) {
+        return 0.0;
     }
     
     return maxQ;
@@ -414,8 +501,10 @@ void doTraining()
     
     lcd.clear();
     lcd.print("Starting Q-Learning");
+    delay(1000);
     lcd.setCursor(0, 1);
     lcd.print("Episode: 0");
+    delay(1000);
     
     Serial.println("=== Q-Learning Training Started ===");
     Serial.println("Episode, Step, State, Action, Reward, Distance");
@@ -428,10 +517,12 @@ void doTraining()
         // Update LCD with episode info
         lcd.clear();
         lcd.print("Episode: ");
+        delay(2000);
         lcd.print(episode + 1);
         lcd.setCursor(0, 1);
-        lcd.print("Reward: 0");
-        
+        lcd.print("Reward:");
+        delay(2000);
+
         for (currentStep = 0; currentStep < STEPS_PER_EPISODE; currentStep++) {
             // Choose action using epsilon-greedy policy
             int action = chooseAction(currentState);
@@ -459,6 +550,7 @@ void doTraining()
             lcd.print("        "); // Clear old reward
             lcd.setCursor(8, 1);
             lcd.print(totalReward, 1);
+            delay(2000);
             
             // Print step information
             Serial.print(episode + 1);
@@ -473,7 +565,7 @@ void doTraining()
             Serial.print(", ");
             Serial.println(lastDistance);
             
-            // Check for serial commands during training
+            // Check for Serial commands during training
             handleSerialCommands();
             
             delay(100); // Brief delay for LCD updates
@@ -494,6 +586,8 @@ void doTraining()
     
     lcd.clear();
     lcd.print("Training Complete!");
+    delay(5000);
+    lcd.clear();
     lcd.setCursor(0, 1);
     lcd.print("Q-table saved");
     delay(3000);
@@ -517,6 +611,8 @@ void doLearnedBehavior()
     
     lcd.clear();
     lcd.print("Demonstrating");
+    delay(2000);
+    lcd.clear();
     lcd.setCursor(0, 1);
     lcd.print("Learned Behavior");
     delay(2000);
@@ -555,6 +651,7 @@ void doLearnedBehavior()
             lcd.print(nextState);
             lcd.print(" Q:");
             lcd.print(qTable[currentState][bestAction], 1);
+            delay(4000);
             
             moveToState(nextState);
             currentState = nextState;
@@ -621,7 +718,7 @@ void healthCheck()
     lcd.clear();
 }
 
-// === SERIAL COMMAND HANDLING ===
+// === Serial COMMAND HANDLING ===
 void handleSerialCommands() {
     if (Serial.available()) {
         String command = Serial.readString();
@@ -752,25 +849,72 @@ void setup()
 // === MAIN LOOP ===
 void loop()
 {
-    // Handle serial commands
+    // Handle Serial commands
     handleSerialCommands();
     
-    // Update LCD based on current mode
+    // Main robot behavior loop
     if (currentMode == MODE_IDLE && systemReady) {
         static unsigned long lastUpdate = 0;
-        if (millis() - lastUpdate > 5000) { // Update every 5 seconds
+        static bool autoStartComplete = false;
+        
+        // Auto-start training if not done yet
+        if (!hasLearnedBehavior && !autoStartComplete) {
             lcd.clear();
-            lcd.print("Robot ");
-            lcd.print(robot_number);
-            lcd.print(" Ready");
+            lcd.print("Auto-starting");
             lcd.setCursor(0, 1);
-            if (hasLearnedBehavior) {
-                lcd.print("Trained & Ready");
-            } else {
-                lcd.print("Send 'train' cmd");
+            lcd.print("Training in 3s...");
+            delay(3000);
+            
+            Serial.println("Auto-starting Q-Learning training...");
+            doTraining();
+            autoStartComplete = true;
+        }
+        
+        // If training is complete, continuously demonstrate learned behavior
+        if (hasLearnedBehavior && !isLearning) {
+            static unsigned long lastDemoTime = 0;
+            
+            // Run demonstration every 10 seconds
+            if (millis() - lastDemoTime > 10000) {
+                Serial.println("Running learned behavior demonstration...");
+                doLearnedBehavior();
+                lastDemoTime = millis();
+                
+                // Wait 5 seconds before next demonstration
+                lcd.clear();
+                lcd.print("Demo Complete");
+                delay(1000);
+                lcd.setCursor(0, 1);
+                lcd.print("Next in 10s...");
+                delay(5000);
+            }
+        }
+        
+        // Update LCD status every 5 seconds (when not running demos)
+        if (millis() - lastUpdate > 5000) {
+            if (!isLearning && hasLearnedBehavior) {
+                static unsigned long nextDemo = 0;
+                nextDemo = 10000 - (millis() - lastActionTime);
+                
+                lcd.clear();
+                lcd.print("Robot ");
+                lcd.print(robot_number);
+                lcd.print(" Active");
+                lcd.setCursor(0, 1);
+                lcd.print("Next demo: ");
+                lcd.print(nextDemo / 1000);
+                lcd.print("s");
+            } else if (!hasLearnedBehavior) {
+                lcd.clear();
+                lcd.print("Robot ");
+                lcd.print(robot_number);
+                lcd.print(" Ready");
+                lcd.setCursor(0, 1);
+                lcd.print("Preparing...");
             }
             lastUpdate = millis();
         }
     }
     
     delay(100); // Small delay to prevent excessive loop iterations
+}
