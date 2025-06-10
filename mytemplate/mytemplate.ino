@@ -12,6 +12,7 @@
 #define EEPROM_SIZE 2048  // Increased size for larger Q-table storage
 #define ROBOT_NUM_ADDR 0  // EEPROM address for robot number
 #define QTABLE_ADDR 8     // Starting address for Q-table in EEPROM
+#define OBJECTIVE_ADDR 4  // EEPROM address for current objective
 
 // === ENHANCED Q-LEARNING PARAMETERS ===
 #define GRID_SIZE 5             // 5x5 grid instead of 3x3
@@ -48,6 +49,18 @@ char ssid[32];
 char ota_hostname[32];
 uint8_t robot_number = 0;
 
+// === ROBOT OBJECTIVES ===
+enum RobotObjective {
+    OBJECTIVE_GET_CLOSE = 0,    // Approach objects/walls
+    OBJECTIVE_GET_FAR = 1,      // Move away from objects/walls
+    OBJECTIVE_MAINTAIN = 2,     // Maintain specific distance
+    OBJECTIVE_EXPLORE = 3,      // Maximize distance variety
+    OBJECTIVE_ADAPTIVE = 4      // Switch between behaviors
+};
+
+RobotObjective currentObjective = OBJECTIVE_GET_CLOSE;
+String objectiveNames[] = {"GET_CLOSE", "GET_FAR", "MAINTAIN", "EXPLORE", "ADAPTIVE"};
+
 // === ENHANCED Q-LEARNING VARIABLES ===
 float qTable[NUM_STATES][NUM_ACTIONS];  // Q-learning table
 int currentState = 12;                  // Start at center position (state 12 in 5x5 grid)
@@ -59,6 +72,12 @@ float totalReward = 0;                  // Cumulative reward tracker
 float lastDistance = 0;                 // Last measured distance
 unsigned long lastActionTime = 0;       // Time of last action
 bool systemReady = false;               // System initialization flag
+
+// Adaptive objective variables
+bool seekingClose = true;
+int stepsInCurrentMode = 0;
+float recentDistances[5] = {0, 0, 0, 0, 0};
+int distanceIndex = 0;
 
 // Robot operation modes
 enum RobotMode {
@@ -106,65 +125,46 @@ enum ActionType {
     ACTION_NORTHWEST = 7  // Move up-left
 };
 
-// Enhanced action to state transition mapping for 5x5 grid
-int getNextStateFromAction(int currentState, int action) {
-    int row = currentState / GRID_SIZE;
-    int col = currentState % GRID_SIZE;
-    int newRow = row;
-    int newCol = col;
-    
-    switch(action) {
-        case ACTION_NORTH:
-            newRow = row - 1;
-            break;
-        case ACTION_NORTHEAST:
-            newRow = row - 1;
-            newCol = col + 1;
-            break;
-        case ACTION_EAST:
-            newCol = col + 1;
-            break;
-        case ACTION_SOUTHEAST:
-            newRow = row + 1;
-            newCol = col + 1;
-            break;
-        case ACTION_SOUTH:
-            newRow = row + 1;
-            break;
-        case ACTION_SOUTHWEST:
-            newRow = row + 1;
-            newCol = col - 1;
-            break;
-        case ACTION_WEST:
-            newCol = col - 1;
-            break;
-        case ACTION_NORTHWEST:
-            newRow = row - 1;
-            newCol = col - 1;
-            break;
-    }
-    
-    // Check bounds
-    if (newRow < 0 || newRow >= GRID_SIZE || newCol < 0 || newCol >= GRID_SIZE) {
-        return -1; // Invalid move
-    }
-    
-    return newRow * GRID_SIZE + newCol;
-}
-
-// Get valid actions from current state
-int getValidActions(int state, int validActions[]) {
-    int count = 0;
-    for (int action = 0; action < NUM_ACTIONS; action++) {
-        if (getNextStateFromAction(state, action) != -1) {
-            validActions[count++] = action;
-        }
-    }
-    return count;
-}
-
 // FreeRTOS task handle for OTA
 TaskHandle_t otaTaskHandle = NULL;
+
+// === OBJECTIVE MANAGEMENT FUNCTIONS ===
+void saveObjectiveToEEPROM() {
+    EEPROM.write(OBJECTIVE_ADDR, (uint8_t)currentObjective);
+    EEPROM.commit();
+    Serial.print("Saved objective: ");
+    Serial.println(objectiveNames[currentObjective]);
+}
+
+void loadObjectiveFromEEPROM() {
+    uint8_t obj = EEPROM.read(OBJECTIVE_ADDR);
+    if (obj < 5) {
+        currentObjective = (RobotObjective)obj;
+        Serial.print("Loaded objective: ");
+        Serial.println(objectiveNames[currentObjective]);
+    } else {
+        currentObjective = OBJECTIVE_GET_CLOSE;
+        saveObjectiveToEEPROM();
+    }
+}
+
+void setObjective(RobotObjective newObjective) {
+    currentObjective = newObjective;
+    saveObjectiveToEEPROM();
+    
+    // Reset learning state when changing objectives
+    hasLearnedBehavior = false;
+    
+    lcd.clear();
+    lcd.print("Objective Set:");
+    lcd.setCursor(0, 1);
+    lcd.print(objectiveNames[currentObjective]);
+    delay(2000);
+    
+    Serial.print("Objective changed to: ");
+    Serial.println(objectiveNames[currentObjective]);
+    Serial.println("Previous learning reset. Train again for new behavior.");
+}
 
 // === EEPROM FUNCTIONS ===
 void saveRobotNumber(uint8_t number) {
@@ -214,7 +214,8 @@ void saveQTableToEEPROM() {
         }
     }
     EEPROM.commit();
-    Serial.println("Enhanced Q-table saved to EEPROM (25 states validated)");
+    Serial.print("Q-table saved for objective: ");
+    Serial.println(objectiveNames[currentObjective]);
 }
 
 void loadQTableFromEEPROM() {
@@ -229,7 +230,8 @@ void loadQTableFromEEPROM() {
             qTable[state][action] = *(float*)bytes;
         }
     }
-    Serial.println("Enhanced Q-table loaded from EEPROM (25 states)");
+    Serial.print("Q-table loaded for objective: ");
+    Serial.println(objectiveNames[currentObjective]);
     
     // Validate loaded data
     validateQTable();
@@ -354,6 +356,274 @@ void moveToState(int state) {
     delay(MEASUREMENT_DELAY);
 }
 
+// === GRID NAVIGATION FUNCTIONS ===
+int getNextStateFromAction(int currentState, int action) {
+    int row = currentState / GRID_SIZE;
+    int col = currentState % GRID_SIZE;
+    int newRow = row;
+    int newCol = col;
+    
+    switch(action) {
+        case ACTION_NORTH:
+            newRow = row - 1;
+            break;
+        case ACTION_NORTHEAST:
+            newRow = row - 1;
+            newCol = col + 1;
+            break;
+        case ACTION_EAST:
+            newCol = col + 1;
+            break;
+        case ACTION_SOUTHEAST:
+            newRow = row + 1;
+            newCol = col + 1;
+            break;
+        case ACTION_SOUTH:
+            newRow = row + 1;
+            break;
+        case ACTION_SOUTHWEST:
+            newRow = row + 1;
+            newCol = col - 1;
+            break;
+        case ACTION_WEST:
+            newCol = col - 1;
+            break;
+        case ACTION_NORTHWEST:
+            newRow = row - 1;
+            newCol = col - 1;
+            break;
+    }
+    
+    // Check bounds
+    if (newRow < 0 || newRow >= GRID_SIZE || newCol < 0 || newCol >= GRID_SIZE) {
+        return -1; // Invalid move
+    }
+    
+    return newRow * GRID_SIZE + newCol;
+}
+
+// Get valid actions from current state
+int getValidActions(int state, int validActions[]) {
+    int count = 0;
+    for (int action = 0; action < NUM_ACTIONS; action++) {
+        if (getNextStateFromAction(state, action) != -1) {
+            validActions[count++] = action;
+        }
+    }
+    return count;
+}
+
+// === MULTIPLE OBJECTIVE REWARD FUNCTIONS ===
+float executeAction_GetClose(int nextState) {
+    float initialDistance = getDistance();
+    moveToState(nextState);
+    float finalDistance = getDistance();
+    
+    float movement = initialDistance - finalDistance; // Positive = closer
+    float reward = 0;
+    
+    // Reward getting closer
+    if (movement > MIN_MOVEMENT) {
+        reward = movement * 15 + 5; // High reward for approaching
+    } else if (movement < -MIN_MOVEMENT) {
+        reward = movement * 8 - 2; // Penalty for moving away
+    } else {
+        reward = -0.5; // Small penalty for no movement
+    }
+    
+    // Optimal distance bonus (close but not too close)
+    if (finalDistance < 10 && finalDistance > 3) {
+        reward += 10; // Sweet spot bonus
+    } else if (finalDistance <= 3) {
+        reward -= 5; // Too close penalty
+    }
+    
+    lastDistance = finalDistance;
+    return reward;
+}
+
+float executeAction_GetFar(int nextState) {
+    float initialDistance = getDistance();
+    moveToState(nextState);
+    float finalDistance = getDistance();
+    
+    float movement = finalDistance - initialDistance; // Positive = farther
+    float reward = 0;
+    
+    // Reward getting farther
+    if (movement > MIN_MOVEMENT) {
+        reward = movement * 15 + 5; // High reward for moving away
+    } else if (movement < -MIN_MOVEMENT) {
+        reward = movement * 8 - 2; // Penalty for getting closer
+    } else {
+        reward = -0.5; // Small penalty for no movement
+    }
+    
+    // Distance-based rewards
+    if (finalDistance > 50) {
+        reward += 10; // Bonus for being far away
+    } else if (finalDistance < 10) {
+        reward -= 5; // Penalty for being too close
+    }
+    
+    // Progressive distance reward
+    if (finalDistance > 100) {
+        reward += 15; // Extra bonus for very far distances
+    }
+    
+    lastDistance = finalDistance;
+    return reward;
+}
+
+float executeAction_MaintainDistance(int nextState) {
+    float initialDistance = getDistance();
+    moveToState(nextState);
+    float finalDistance = getDistance();
+    
+    float targetDistance = 20.0; // Target: 20cm from wall
+    float tolerance = 3.0;        // ±3cm tolerance
+    
+    float reward = 0;
+    
+    // Calculate how close we are to target distance
+    float distanceError = abs(finalDistance - targetDistance);
+    
+    if (distanceError <= tolerance) {
+        // Perfect! We're within tolerance
+        reward = 20 - distanceError * 2; // Higher reward for being closer to target
+    } else {
+        // Penalty increases with distance from target
+        reward = -distanceError * 0.5;
+    }
+    
+    // Bonus for improving (getting closer to target)
+    float initialError = abs(initialDistance - targetDistance);
+    if (distanceError < initialError) {
+        reward += 5; // Improvement bonus
+    }
+    
+    lastDistance = finalDistance;
+    return reward;
+}
+
+float executeAction_Explore(int nextState) {
+    float initialDistance = getDistance();
+    moveToState(nextState);
+    float finalDistance = getDistance();
+    
+    float reward = 0;
+    
+    // Store current distance in circular buffer
+    recentDistances[distanceIndex] = finalDistance;
+    distanceIndex = (distanceIndex + 1) % 5;
+    
+    // Calculate variance in recent distances (exploration reward)
+    float mean = 0;
+    for (int i = 0; i < 5; i++) {
+        mean += recentDistances[i];
+    }
+    mean /= 5.0;
+    
+    float variance = 0;
+    for (int i = 0; i < 5; i++) {
+        variance += pow(recentDistances[i] - mean, 2);
+    }
+    variance /= 5.0;
+    
+    // Higher variance = better exploration
+    reward = variance * 0.1;
+    
+    // Prevent getting too close or too far
+    if (finalDistance < 5) {
+        reward -= 10; // Safety penalty
+    } else if (finalDistance > 150) {
+        reward -= 5; // Don't go too far
+    }
+    
+    // Bonus for new distances
+    bool isNewDistance = true;
+    for (int i = 0; i < 4; i++) {
+        if (abs(recentDistances[i] - finalDistance) < 5) {
+            isNewDistance = false;
+            break;
+        }
+    }
+    if (isNewDistance) {
+        reward += 5; // Exploration bonus
+    }
+    
+    lastDistance = finalDistance;
+    return reward;
+}
+
+float executeAction_Adaptive(int nextState) {
+    float initialDistance = getDistance();
+    moveToState(nextState);
+    float finalDistance = getDistance();
+    
+    stepsInCurrentMode++;
+    float reward = 0;
+    
+    if (seekingClose) {
+        // Currently trying to get close
+        float movement = initialDistance - finalDistance;
+        if (movement > MIN_MOVEMENT) {
+            reward = movement * 12 + 3;
+        } else if (movement < -MIN_MOVEMENT) {
+            reward = movement * 6;
+        }
+        
+        // Switch to "get far" mode if we're close enough
+        if (finalDistance < 15 || stepsInCurrentMode > 25) {
+            seekingClose = false;
+            stepsInCurrentMode = 0;
+            lcd.clear();
+            lcd.print("Mode: GET FAR");
+            delay(1000);
+            Serial.println("Adaptive: Switching to GET FAR mode");
+        }
+    } else {
+        // Currently trying to get far
+        float movement = finalDistance - initialDistance;
+        if (movement > MIN_MOVEMENT) {
+            reward = movement * 12 + 3;
+        } else if (movement < -MIN_MOVEMENT) {
+            reward = movement * 6;
+        }
+        
+        // Switch to "get close" mode if we're far enough
+        if (finalDistance > 50 || stepsInCurrentMode > 25) {
+            seekingClose = true;
+            stepsInCurrentMode = 0;
+            lcd.clear();
+            lcd.print("Mode: GET CLOSE");
+            delay(1000);
+            Serial.println("Adaptive: Switching to GET CLOSE mode");
+        }
+    }
+    
+    lastDistance = finalDistance;
+    return reward;
+}
+
+// Main execute action function that calls appropriate objective function
+float executeAction(int nextState) {
+    switch (currentObjective) {
+        case OBJECTIVE_GET_CLOSE:
+            return executeAction_GetClose(nextState);
+        case OBJECTIVE_GET_FAR:
+            return executeAction_GetFar(nextState);
+        case OBJECTIVE_MAINTAIN:
+            return executeAction_MaintainDistance(nextState);
+        case OBJECTIVE_EXPLORE:
+            return executeAction_Explore(nextState);
+        case OBJECTIVE_ADAPTIVE:
+            return executeAction_Adaptive(nextState);
+        default:
+            return executeAction_GetClose(nextState);
+    }
+}
+
 // === ENHANCED Q-LEARNING FUNCTIONS ===
 void initializeQTable() {
     // Initialize all Q-values to zero
@@ -408,49 +678,6 @@ int chooseBestAction(int state) {
     }
     
     return bestAction;
-}
-
-// Enhanced reward function with more sophisticated scoring
-float executeAction(int nextState) {
-    // Measure initial distance
-    float initialDistance = getDistance();
-    
-    // Move to new state
-    moveToState(nextState);
-    
-    // Measure final distance
-    float finalDistance = getDistance();
-    
-    // Calculate movement and reward
-    float movement = initialDistance - finalDistance;
-    float reward = 0;
-    
-    // Enhanced reward function
-    if (movement > MIN_MOVEMENT) {
-        // Positive reward for forward movement (scaled by distance)
-        reward = movement * 15 + 5; // Base reward + scaled movement
-    } else if (movement < -MIN_MOVEMENT) {
-        // Penalty for backward movement
-        reward = movement * 8 - 2;
-    } else {
-        // Small penalty for no significant movement
-        reward = -0.5;
-    }
-    
-    // Bonus for getting very close to objects
-    if (finalDistance < 10 && finalDistance > 3) {
-        reward += 10; // Bonus for optimal distance
-    } else if (finalDistance <= 3) {
-        reward -= 5; // Penalty for getting too close
-    }
-    
-    // Distance-based exploration bonus
-    if (finalDistance < 50) {
-        reward += (50 - finalDistance) * 0.2;
-    }
-    
-    lastDistance = finalDistance;
-    return reward;
 }
 
 void updateQTable(int state, int action, float reward, int nextState) {
@@ -546,18 +773,26 @@ void doTraining() {
     isLearning = true;
     
     lcd.clear();
-    lcd.print("Enhanced Q-Learn");
+    lcd.print("Training for:");
     lcd.setCursor(0, 1);
-    lcd.print("25 States Ready");
-    delay(2000);
+    lcd.print(objectiveNames[currentObjective]);
+    delay(3000);
     
-    Serial.println("=== Enhanced Q-Learning Training Started (5x5 Grid) ===");
+    Serial.println("=== Enhanced Q-Learning Training Started ===");
+    Serial.print("Objective: ");
+    Serial.println(objectiveNames[currentObjective]);
     Serial.println("Episode, Step, State, Action, Reward, Distance, Row, Col");
     
     for (episode = 0; episode < MAX_EPISODES && isLearning; episode++) {
         totalReward = 0;
         currentState = 12; // Center of 5x5 grid
         moveToState(currentState);
+        
+        // Reset adaptive variables for each episode
+        if (currentObjective == OBJECTIVE_ADAPTIVE) {
+            seekingClose = true;
+            stepsInCurrentMode = 0;
+        }
         
         // Update LCD with episode info
         lcd.clear();
@@ -580,7 +815,7 @@ void doTraining() {
                 continue;
             }
             
-            // Execute action and measure reward
+            // Execute action and measure reward based on current objective
             float reward = executeAction(nextState);
             totalReward += reward;
             
@@ -624,7 +859,10 @@ void doTraining() {
         Serial.print("Episode ");
         Serial.print(episode + 1);
         Serial.print(" completed. Total reward: ");
-        Serial.println(totalReward, 2);
+        Serial.print(totalReward, 2);
+        Serial.print(" (");
+        Serial.print(objectiveNames[currentObjective]);
+        Serial.println(")");
     }
     
     // Save learned Q-table to EEPROM
@@ -635,12 +873,14 @@ void doTraining() {
     currentMode = MODE_IDLE;
     
     lcd.clear();
-    lcd.print("Enhanced Training");
+    lcd.print("Training Done!");
     lcd.setCursor(0, 1);
-    lcd.print("Complete! 25 St.");
+    lcd.print(objectiveNames[currentObjective]);
     delay(3000);
     
     Serial.println("=== Enhanced Q-Learning Training Completed ===");
+    Serial.print("Trained for objective: ");
+    Serial.println(objectiveNames[currentObjective]);
 }
 
 // === ENHANCED DEMONSTRATION FUNCTION ===
@@ -657,17 +897,25 @@ void doLearnedBehavior() {
     currentMode = MODE_DEMONSTRATION;
     
     lcd.clear();
-    lcd.print("Enhanced Demo");
+    lcd.print("Demo:");
     lcd.setCursor(0, 1);
-    lcd.print("5x5 Grid Policy");
+    lcd.print(objectiveNames[currentObjective]);
     delay(2000);
     
-    Serial.println("=== Enhanced Behavior Demonstration (5x5 Grid) ===");
+    Serial.println("=== Enhanced Behavior Demonstration ===");
+    Serial.print("Demonstrating objective: ");
+    Serial.println(objectiveNames[currentObjective]);
     
     // Reset to center position
     currentState = 12; // Center of 5x5 grid
     moveToState(currentState);
     delay(1000);
+    
+    // Reset adaptive variables for demonstration
+    if (currentObjective == OBJECTIVE_ADAPTIVE) {
+        seekingClose = true;
+        stepsInCurrentMode = 0;
+    }
     
     // Follow best learned policy
     for (int step = 0; step < 30; step++) {
@@ -716,9 +964,10 @@ void doLearnedBehavior() {
             lcd.print(nextCol);
             lcd.print(")");
             
-            moveToState(nextState);
+            // Execute the action to show the learned behavior
+            executeAction(nextState);
             currentState = nextState;
-            delay(2000);
+            delay(1500);
         } else {
             break;
         }
@@ -726,9 +975,9 @@ void doLearnedBehavior() {
     
     currentMode = MODE_IDLE;
     lcd.clear();
-    lcd.print("Enhanced Demo");
+    lcd.print("Demo Complete!");
     lcd.setCursor(0, 1);
-    lcd.print("Complete!");
+    lcd.print(objectiveNames[currentObjective]);
     delay(2000);
 }
 
@@ -737,9 +986,9 @@ void healthCheck() {
     currentMode = MODE_HEALTH_CHECK;
     
     lcd.clear();
-    lcd.print("Enhanced Health");
+    lcd.print("Health Check");
     lcd.setCursor(0, 1);
-    lcd.print("Check - 25 St.");
+    lcd.print("Multi-Objective");
     delay(1500);
 
     // Test distance sensor
@@ -760,7 +1009,7 @@ void healthCheck() {
     lcd.print("Testing 5x5 Grid");
     delay(1000);
     
-    // Test corner positions
+    // Test corner positions and center
     int testStates[] = {0, 4, 12, 20, 24}; // Corners and center
     for (int i = 0; i < 5; i++) {
         moveToState(testStates[i]);
@@ -770,78 +1019,16 @@ void healthCheck() {
     // Return to center
     moveToState(12);
     
+    // Display current objective
     lcd.clear();
-    lcd.print("Health Check OK");
+    lcd.print("Health OK");
     lcd.setCursor(0, 1);
-    lcd.print("25 States Ready");
+    lcd.print("Obj: ");
+    lcd.print(objectiveNames[currentObjective]);
     delay(2000);
     
     currentMode = MODE_IDLE;
     systemReady = true;
-}
-
-// === ENHANCED SERIAL COMMANDS ===
-void handleSerialCommands() {
-    if (Serial.available()) {
-        String command = Serial.readString();
-        command.trim();
-        command.toLowerCase();
-        
-        if (command == "train" || command == "t") {
-            if (!isLearning) {
-                Serial.println("Starting enhanced training (5x5 grid)...");
-                doTraining();
-            } else {
-                Serial.println("Training already in progress!");
-            }
-        } else if (command == "demo" || command == "d") {
-            if (!isLearning) {
-                Serial.println("Starting enhanced demonstration...");
-                doLearnedBehavior();
-            } else {
-                Serial.println("Cannot demo during training!");
-            }
-        } else if (command == "stop" || command == "s") {
-            isLearning = false;
-            currentMode = MODE_IDLE;
-            Serial.println("Stopped current operation.");
-        } else if (command == "health" || command == "h") {
-            if (!isLearning) {
-                healthCheck();
-            } else {
-                Serial.println("Cannot run health check during training!");
-            }
-        } else if (command == "reset" || command == "r") {
-            if (!isLearning) {
-                initializeQTable();
-                hasLearnedBehavior = false;
-                Serial.println("Enhanced Q-table reset (25 states).");
-            } else {
-                Serial.println("Cannot reset during training!");
-            }
-        } else if (command == "save") {
-            saveQTableToEEPROM();
-        } else if (command == "load") {
-            loadQTableFromEEPROM();
-            hasLearnedBehavior = true;
-        } else if (command == "stats") {
-            printQTableStats();
-        } else if (command == "grid") {
-            printGridVisualization();
-        } else if (command == "help") {
-            Serial.println("Enhanced Q-Learning Robot Commands:");
-            Serial.println("train/t - Start enhanced training (5x5 grid)");
-            Serial.println("demo/d - Demonstrate learned behavior");
-            Serial.println("stop/s - Stop current operation");
-            Serial.println("health/h - Run enhanced health check");
-            Serial.println("reset/r - Reset Q-table (25 states)");
-            Serial.println("save - Save Q-table to EEPROM");
-            Serial.println("load - Load Q-table from EEPROM");
-            Serial.println("stats - Show Q-table statistics");
-            Serial.println("grid - Show grid visualization");
-            Serial.println("help - Show this help message");
-        }
-    }
 }
 
 // === ENHANCED UTILITY FUNCTIONS ===
@@ -851,7 +1038,9 @@ void printQTableStats() {
     float minQ = 999999;
     int nonZeroCount = 0;
     
-    Serial.println("=== Enhanced Q-Table Statistics (5x5 Grid) ===");
+    Serial.println("=== Enhanced Q-Table Statistics ===");
+    Serial.print("Current Objective: ");
+    Serial.println(objectiveNames[currentObjective]);
     
     for (int state = 0; state < NUM_STATES; state++) {
         for (int action = 0; action < NUM_ACTIONS; action++) {
@@ -904,6 +1093,8 @@ void printQTableStats() {
 
 void printGridVisualization() {
     Serial.println("=== 5x5 Grid Visualization ===");
+    Serial.print("Current Objective: ");
+    Serial.println(objectiveNames[currentObjective]);
     Serial.println("Grid Layout with State Numbers:");
     
     for (int row = 0; row < GRID_SIZE; row++) {
@@ -952,4 +1143,268 @@ void printGridVisualization() {
     
     Serial.println("\nAction Directions:");
     Serial.println("0=N, 1=NE, 2=E, 3=SE, 4=S, 5=SW, 6=W, 7=NW");
+    
+    Serial.println("\nObjective Descriptions:");
+    Serial.println("GET_CLOSE: Approach objects/walls safely");
+    Serial.println("GET_FAR: Move away from objects/walls");
+    Serial.println("MAINTAIN: Keep exactly 20cm from objects");
+    Serial.println("EXPLORE: Maximize distance variety");
+    Serial.println("ADAPTIVE: Switch between close/far modes");
+}
+
+// === ENHANCED SERIAL COMMANDS ===
+void handleSerialCommands() {
+    if (Serial.available()) {
+        String command = Serial.readString();
+        command.trim();
+        command.toLowerCase();
+        
+        if (command == "train" || command == "t") {
+            if (!isLearning) {
+                Serial.print("Starting training for objective: ");
+                Serial.println(objectiveNames[currentObjective]);
+                doTraining();
+            } else {
+                Serial.println("Training already in progress!");
+            }
+        } else if (command == "demo" || command == "d") {
+            if (!isLearning) {
+                Serial.print("Starting demonstration for: ");
+                Serial.println(objectiveNames[currentObjective]);
+                doLearnedBehavior();
+            } else {
+                Serial.println("Cannot demo during training!");
+            }
+        } else if (command == "stop" || command == "s") {
+            isLearning = false;
+            currentMode = MODE_IDLE;
+            Serial.println("Stopped current operation.");
+        } else if (command == "health" || command == "h") {
+            if (!isLearning) {
+                healthCheck();
+            } else {
+                Serial.println("Cannot run health check during training!");
+            }
+        } else if (command == "reset" || command == "r") {
+            if (!isLearning) {
+                initializeQTable();
+                hasLearnedBehavior = false;
+                Serial.println("Q-table reset for current objective.");
+            } else {
+                Serial.println("Cannot reset during training!");
+            }
+        } else if (command == "save") {
+            saveQTableToEEPROM();
+        } else if (command == "load") {
+            loadQTableFromEEPROM();
+            hasLearnedBehavior = true;
+        } else if (command == "stats") {
+            printQTableStats();
+        } else if (command == "grid") {
+            printGridVisualization();
+        } else if (command == "close") {
+            setObjective(OBJECTIVE_GET_CLOSE);
+        } else if (command == "far") {
+            setObjective(OBJECTIVE_GET_FAR);
+        } else if (command == "maintain") {
+            setObjective(OBJECTIVE_MAINTAIN);
+        } else if (command == "explore") {
+            setObjective(OBJECTIVE_EXPLORE);
+        } else if (command == "adaptive") {
+            setObjective(OBJECTIVE_ADAPTIVE);
+        } else if (command == "objective" || command == "obj") {
+            Serial.print("Current objective: ");
+            Serial.println(objectiveNames[currentObjective]);
+            Serial.println("Available objectives:");
+            Serial.println("close - Approach objects/walls");
+            Serial.println("far - Move away from objects/walls");  
+            Serial.println("maintain - Keep 20cm distance");
+            Serial.println("explore - Maximize distance variety");
+            Serial.println("adaptive - Switch between behaviors");
+        } else if (command == "help") {
+            Serial.println("=== Multi-Objective Q-Learning Robot Commands ===");
+            Serial.println("TRAINING:");
+            Serial.println("train/t - Start training for current objective");
+            Serial.println("demo/d - Demonstrate learned behavior");
+            Serial.println("stop/s - Stop current operation");
+            Serial.println("reset/r - Reset Q-table");
+            Serial.println("");
+            Serial.println("OBJECTIVES:");
+            Serial.println("close - Set objective: GET CLOSE to objects");
+            Serial.println("far - Set objective: GET FAR from objects");
+            Serial.println("maintain - Set objective: MAINTAIN 20cm distance");
+            Serial.println("explore - Set objective: EXPLORE environment");
+            Serial.println("adaptive - Set objective: ADAPTIVE switching");
+            Serial.println("objective/obj - Show current objective");
+            Serial.println("");
+            Serial.println("UTILITIES:");
+            Serial.println("health/h - Run system health check");
+            Serial.println("save - Save Q-table to EEPROM");
+            Serial.println("load - Load Q-table from EEPROM");
+            Serial.println("stats - Show Q-table statistics");
+            Serial.println("grid - Show 5x5 grid layout");
+            Serial.println("help - Show this help message");
+            Serial.println("");
+            Serial.print("Current objective: ");
+            Serial.println(objectiveNames[currentObjective]);
+        }
+    }
+}
+
+// === SETUP FUNCTION ===
+void setup() {
+    Serial.begin(9600);
+    delay(1000);
+
+    // Initialize EEPROM with larger size for enhanced Q-table
+    EEPROM.begin(EEPROM_SIZE);
+
+    // Read or set robot number
+    robot_number = readRobotNumber();
+    snprintf(ssid, sizeof(ssid), "%s%d", base_ssid, robot_number);
+    snprintf(ota_hostname, sizeof(ota_hostname), "%s%d", base_ota_hostname, robot_number);
+
+    // Load saved objective
+    loadObjectiveFromEEPROM();
+
+    // Initialize AP and OTA
+    setup_ap();
+    setup_ota();
+
+    // Start OTA task
+    xTaskCreatePinnedToCore(
+        otaTask,        
+        "OTATask",      
+        4096,           
+        NULL,           
+        1,              
+        &otaTaskHandle, 
+        1               
+    );
+
+    // Initialize LCD
+    lcd.init();
+    lcd.backlight();
+    lcd.clear();
+    lcd.print("Multi-Obj Robot");
+    lcd.setCursor(0, 1);
+    lcd.print("Bot ");
+    lcd.print(robot_number);
+    lcd.print(" - 5x5");
+    delay(2000);
+
+    // Show current objective
+    lcd.clear();
+    lcd.print("Objective:");
+    lcd.setCursor(0, 1);
+    lcd.print(objectiveNames[currentObjective]);
+    delay(3000);
+
+    // Attach servos with enhanced pulse widths for better precision
+    servodown.attach(control_servo_down, 500, 2500);
+    servoup.attach(control_servo_up, 500, 2500);
+
+    // Set servos to center position (state 12)
+    servodown.write(servoDownPositions[12]);
+    servoup.write(servoUpPositions[12]);
+    delay(1000);
+
+    // Initialize enhanced Q-learning system
+    initializeQTable();
+    randomSeed(analogRead(A0));
+
+    // Notify enhanced setup completion
+    lcd.clear();
+    lcd.print("Multi-Obj Setup");
+    lcd.setCursor(0, 1);
+    lcd.print("Complete!");
+    delay(2000);
+    
+    // Run enhanced health check
+    healthCheck();
+    
+    // Display ready message
+    lcd.clear();
+    lcd.print("Multi-Obj Ready!");
+    lcd.setCursor(0, 1);
+    lcd.print("Send 'help'");
+    
+    Serial.println("=== Multi-Objective ESP32 Q-Learning Robot Ready ===");
+    Serial.println("Features: 5x5 Grid (25 states), 8-directional movement");
+    Serial.println("Objectives: GET_CLOSE, GET_FAR, MAINTAIN, EXPLORE, ADAPTIVE");
+    Serial.print("Current objective: ");
+    Serial.println(objectiveNames[currentObjective]);
+    Serial.println("Send 'help' for all available commands");
+    Serial.println("Send 'objective' to see available objectives");
+}
+
+// === ENHANCED MAIN LOOP ===
+void loop() {
+    // Handle Serial commands
+    handleSerialCommands();
+    
+    // Enhanced robot behavior loop
+    if (currentMode == MODE_IDLE && systemReady) {
+        static unsigned long lastUpdate = 0;
+        static bool autoStartComplete = false;
+        static unsigned long lastDemoTime = 0;
+        
+        // Auto-start training if not done yet for current objective
+        if (!hasLearnedBehavior && !autoStartComplete) {
+            lcd.clear();
+            lcd.print("Auto Training:");
+            lcd.setCursor(0, 1);
+            lcd.print(objectiveNames[currentObjective]);
+            delay(5000);
+            
+            Serial.print("Auto-starting training for objective: ");
+            Serial.println(objectiveNames[currentObjective]);
+            doTraining();
+            autoStartComplete = true;
+        }
+        
+        // Continuous demonstration of learned behavior
+        if (hasLearnedBehavior && !isLearning) {
+            // Run demonstration every 20 seconds (longer for complex behaviors)
+            if (millis() - lastDemoTime > 20000) {
+                Serial.print("Running learned behavior for: ");
+                Serial.println(objectiveNames[currentObjective]);
+                doLearnedBehavior();
+                lastDemoTime = millis();
+                
+                // Enhanced waiting display
+                lcd.clear();
+                lcd.print("Demo Done!");
+                delay(2000);
+                
+                lcd.clear();
+                lcd.print("Next Demo:");
+                lcd.setCursor(0, 1);
+                lcd.print("20 seconds");
+                delay(3000);
+            }
+        }
+        
+        // Enhanced status updates every 3 seconds
+        if (millis() - lastUpdate > 3000) {
+            if (!isLearning && hasLearnedBehavior) {
+                unsigned long timeToNext = 20000 - (millis() - lastDemoTime);
+                
+                lcd.clear();
+                lcd.print(objectiveNames[currentObjective]);
+                lcd.setCursor(0, 1);
+                lcd.print("Next: ");
+                lcd.print(timeToNext / 1000);
+                lcd.print("s");
+            } else if (!hasLearnedBehavior) {
+                lcd.clear();
+                lcd.print("Multi-Obj Robot");
+                lcd.setCursor(0, 1);
+                lcd.print("Preparing...");
+            }
+            lastUpdate = millis();
+        }
+    }
+    
+    delay(50); // Optimized delay for enhanced performance
 }
