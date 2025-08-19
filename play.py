@@ -8,7 +8,8 @@ print("Select action method:")
 print("1. Standard epsilon-greedy (fixed epsilon)")
 print("2. Adaptive epsilon-greedy (decays based on reward convergence)")
 print("3. Fast convergence (adaptive + experience replay + UCB exploration)")
-choice = input("Enter your choice (1, 2, or 3): ").strip()
+print("4. Ultra-minimal Q-learning (maximum computational speed)")
+choice = input("Enter your choice (1, 2, 3, or 4): ").strip()
 
 action_method = "standard"
 if choice == "2":
@@ -17,6 +18,10 @@ if choice == "2":
 elif choice == "3":
     action_method = "fast"
     print("Using fast convergence method with experience replay and UCB exploration")
+elif choice == "4":
+    action_method = "minimal"
+    print("Using ultra-minimal Q-learning method for maximum computational speed")
+    print("Features: Fixed eps=0.5, alpha=0.2, no adaptive features, minimal overhead")
 else:
     print("Using standard epsilon-greedy method")
 
@@ -80,7 +85,12 @@ while i < 900000:
 env = CrawlingRobotEnv(render=True)
 current_state = env.reset()
 total_reward = 0
-agent.eps = 0  # greedy
+
+# Set to greedy mode based on method
+if action_method == "minimal":
+    agent.minimal_eps = 0  # greedy for Method 4
+else:
+    agent.eps = 0  # greedy for other methods
 
 i = 0
 while True:

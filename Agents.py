@@ -11,6 +11,10 @@ class QAgent():
         self.eps = 0.5
         self.action_method = "standard"
         
+        # Method 4: Ultra-minimal parameters
+        self.minimal_alpha = 0.2  # Lower learning rate for Method 4
+        self.minimal_eps = 0.5    # Fixed epsilon for Method 4
+        
         # Adaptive learning rate parameters
         self.initial_alpha = 0.3
         self.min_alpha = 0.01
@@ -53,6 +57,8 @@ class QAgent():
             return self._adaptive_epsilon_greedy(state)
         elif self.action_method == "fast":
             return self._fast_epsilon_greedy(state)
+        elif self.action_method == "minimal":
+            return self._minimal_epsilon_greedy(state)
         else:
             return self._standard_epsilon_greedy(state)
     
@@ -90,8 +96,23 @@ class QAgent():
             action = np.argmax(ucb_values)
         return action
     
+    def _minimal_epsilon_greedy(self, state):
+        """
+        Method 4: Ultra-minimal epsilon-greedy with fixed parameters
+        - Fixed eps = 0.5 (no adaptation)
+        - Pessimistic Q-value initialization (0)
+        - Minimal computational overhead
+        """
+        if random.random() < self.minimal_eps:
+            # randomly select action from state
+            action = np.random.choice(len(self.q_vals[state]))
+        else:
+            # greedily select action from state
+            action = np.argmax(self.q_vals[state])
+        return action
+    
     def set_action_method(self, method):
-        if method in ["standard", "adaptive", "fast"]:
+        if method in ["standard", "adaptive", "fast", "minimal"]:
             self.action_method = method
             if method == "adaptive":
                 self.adaptive_eps = self.initial_eps
@@ -106,6 +127,12 @@ class QAgent():
                 self.steps_since_last_decay = 0
                 self.replay_enabled = True
                 print(f"Fast convergence method initialized with eps: {self.adaptive_eps:.4f}, replay enabled")
+            elif method == "minimal":
+                # Reset to pessimistic initialization for Method 4
+                self.q_vals = defaultdict(lambda: np.array([0. for _ in range(self.env.action_space.n)]))
+                self.replay_enabled = False
+                print(f"Ultra-minimal method initialized with fixed eps: {self.minimal_eps}, alpha: {self.minimal_alpha}")
+                print("Using pessimistic Q-value initialization (0) and no adaptive features")
         else:
             print(f"Unknown method: {method}. Using 'standard' instead.")
             self.action_method = "standard"
@@ -119,6 +146,16 @@ class QAgent():
 
         
     def learn(self, cur_state, action, reward, next_state):
+        # Method 4: Ultra-minimal learning (skip most overhead)
+        if self.action_method == "minimal":
+            # Direct Q-learning update with minimal overhead
+            maxqnew = np.max(self.q_vals[next_state])
+            new_value = reward + self.gamma * maxqnew
+            oldv = self.q_vals[cur_state][action] 
+            self.q_vals[cur_state][action] = oldv + self.minimal_alpha * (new_value - oldv)
+            return
+        
+        # Standard learning for other methods
         self.total_steps += 1
         self.visit_counts[cur_state][action] += 1
         
@@ -252,6 +289,8 @@ class QAgent():
             return f"Method: Adaptive, eps: {self.adaptive_eps:.4f}, Decay step: {self.current_decay_step}/{self.decay_steps}"
         elif self.action_method == "fast":
             return f"Method: Fast, eps: {self.adaptive_eps:.4f}, alpha: {self.adaptive_alpha:.4f}, Replay: {len(self.replay_buffer)}"
+        elif self.action_method == "minimal":
+            return f"Method: Ultra-Minimal, eps: {self.minimal_eps} (fixed), alpha: {self.minimal_alpha} (fixed)"
         else:
             return f"Method: Standard, eps: {self.eps:.4f}"
      
